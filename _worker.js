@@ -43,7 +43,7 @@
 /* ------------------------------ 1. 常量 ------------------------------ */
 
 const DEFAULT_RAW_BASE =
-    "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin";
+    "https://raw.githubusercontent.com/CodePursuer/WARP.yaml/refs/heads/main/admin";
 
 // 注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
 // 每次注册 API 调用都会先随机打乱这些入口的顺序（见 regProxyOrder），
@@ -838,6 +838,7 @@ async function regCall(path, method, body, token, stats) {
                     method,
                     headers,
                     body: body ? JSON.stringify(body) : undefined,
+                    signal: AbortSignal.timeout(15000),
                 });
                 bodyText = await res.text();
             } catch {
@@ -3645,22 +3646,14 @@ function vpnGateStockNodes(cached) {
  * @returns {object[]} 合并去重并重新命名后的节点数组（新对象，不改入参）
  */
 function mergeVpnGatePools(stock, fresh) {
+    // 最新版优先占位，库存只补空缺，合并后最多下发 VPNGATE_MAX_NODES 个
     const merged = [];
-    const indexOf = new Map();   // `host|port` -> merged 中的下标
-    for (const node of normalizeVpnGateNodes(stock)) {
+    const seen = new Set();
+    for (const node of [...normalizeVpnGateNodes(fresh), ...normalizeVpnGateNodes(stock)]) {
+        if (merged.length >= VPNGATE_MAX_NODES) break;
         const key = `${node.host}|${node.port}`;
-        if (indexOf.has(key)) continue;
-        indexOf.set(key, merged.length);
-        merged.push(node);
-    }
-    for (const node of normalizeVpnGateNodes(fresh)) {
-        const key = `${node.host}|${node.port}`;
-        const at = indexOf.get(key);
-        if (at !== undefined) {
-            merged[at] = node;   // 同端点：原位置替换为最新版数据
-            continue;
-        }
-        indexOf.set(key, merged.length);
+        if (seen.has(key)) continue;
+        seen.add(key);
         merged.push(node);
     }
     return nameVpnGateNodes(merged);
@@ -3789,8 +3782,9 @@ async function loadVPNGatePool(env) {
 
     // 4) 上游失败：不动 KV（不覆盖、不写空池），只用库存兜底
     if (!fresh.length) {
-        logVpnGatePoolStats(stock.length, 0, stock);
-        return stock;
+        const capped = stock.slice(0, VPNGATE_MAX_NODES);
+        logVpnGatePoolStats(stock.length, 0, capped);
+        return capped;
     }
 
     // 3) 上游成功：先把最新版原样写入库存（不设 TTL、不写合并结果），再合并下发
@@ -4465,7 +4459,7 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             // 两者都永不抛错：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]；
             // resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
             const [vpnGateNodes, endpoints] = await Promise.all([
-                loadVPNGatePool(env),
+                env.ENABLE_VPNGATE === "0" ? Promise.resolve([]) : loadVPNGatePool(env),
                 resolveEndpoints(env, ua),
             ]);
             body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6);
@@ -4532,6 +4526,9 @@ export default {
             /* ---- 公开统计：免鉴权、不读 KV（必须排在 /api 前缀鉴权块之前） ---- */
             if (pathname === "/stats" || pathname === "/api/stats") {
                 if (method !== "GET" && method !== "HEAD") return text("请用 GET", 405);
+                if (!env || !env.ADMIN || !requireAuth(request, env, host, ua)) {
+                    return json({ ok: false, error: "未授权" }, 401);
+                }
                 return await handleStats(env, method, ua);
             }
 
